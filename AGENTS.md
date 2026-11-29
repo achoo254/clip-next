@@ -4,11 +4,11 @@ Clip (`clip-next`): chọn mẫu, gõ chữ, thêm ảnh rồi nhận video dọ
 
 ## Gate trước khi báo xong
 
-`pnpm lint` → `pnpm typecheck` → `pnpm test`. Máy dev dùng chung: local chỉ chạy lint, typecheck và đúng file test liên quan (`pnpm vitest run <file>`); bộ đầy đủ chạy trên CI (push `main` rồi `gh run watch`). Chỉ dùng `pnpm`, không dùng npm.
+`pnpm lint` → `pnpm typecheck` → `pnpm test`. Máy dev dùng chung: local chỉ chạy lint, typecheck và đúng file test liên quan (`pnpm vitest run <file>`); bộ đầy đủ chạy trên CI (push `main` rồi `bash ../tools/ci-status.sh`). Chỉ dùng `pnpm`, không dùng npm.
 
 ## Deploy prod
 
-Không có môi trường dev hay staging: xong việc, push hết lên `main`, kiểm `ci`, rồi `bash ../tools/deploy-prod.sh clip-next` (script của workspace `hoandat-app`). Không cần hỏi trước. Vẫn hỏi trước khi ghi dữ liệu tay, restore, sửa bí mật/OAuth hay chạy script setup. Chuẩn chung: `../docs/deploy-standard.md`; riêng repo này: `docs/deployment-guide.md`.
+Không có môi trường dev hay staging: xong việc, push hết lên `main`, kiểm `ci` bằng `bash ../tools/ci-status.sh`, rồi `bash ../tools/deploy-prod.sh clip-next` (script của workspace `hoandat-app`). Không cần hỏi trước. Vẫn hỏi trước khi ghi dữ liệu tay, restore, sửa bí mật/OAuth hay chạy script setup. Chuẩn chung: `../docs/deploy-standard.md`; riêng repo này: `docs/deployment-guide.md`.
 
 ## Repo công khai
 
