@@ -4,10 +4,13 @@
 # this command through sudo (infra/setup-deploy-user.sh).
 #   clip-activate-incoming <release-id>
 # One activation at a time (flock). The upload moves to a root-owned directory, is rejected if it holds links or
-# special files or misses a bundle, gets `pnpm install --prod` for the server and worker, then replaces app/ (the
-# previous one kept as app.prev). Changed units and the nginx site are installed (nginx -t first), clip-server
-# restarts and must answer /healthz within 20 s, otherwise app.prev comes back and the script exits 1 (the worker
-# keeps running the previous code). Then clip-worker restarts.
+# special files or misses a bundle, gets `pnpm install --prod` for the server and worker (run as the app user, never
+# as root), then replaces app/ (the previous one kept as app.prev). clip-server restarts and must answer /healthz
+# within 20 s, otherwise app.prev comes back and the script exits 1 (the worker keeps running the previous code).
+# Then clip-worker restarts.
+# The release never changes the host: systemd units, the nginx site and this script itself are installed only by
+# `infra/deploy.sh setup` from an admin machine. A release whose units or nginx site differ from the installed ones
+# gets a warning, and its code is activated anyway.
 set -euo pipefail
 ROOT=/var/www/clip
 PORT=4840
@@ -40,32 +43,27 @@ done
 printf '%s\n' "$ID" >"$NEW/apps/web/dist/RELEASE"
 
 export PATH=/opt/node22/bin:$PATH
-(cd "$NEW" && $PNPM install --prod --frozen-lockfile --filter '@clip/server...' --filter '@clip/worker...' --reporter=silent)
+# Install scripts of the dependencies run as the app user, which runs this code anyway, in a throwaway home.
+chown -R clip:clip "$NEW"
+INSTALL_HOME="$(mktemp -d)"
+chown clip:clip "$INSTALL_HOME"
+runuser -u clip -- env HOME="$INSTALL_HOME" npm_config_cache="$INSTALL_HOME/npm" PATH="$PATH" \
+	sh -c "cd '$NEW' && $PNPM install --prod --frozen-lockfile --filter '@clip/server...' --filter '@clip/worker...' --reporter=silent"
+rm -rf "$INSTALL_HOME"
 chown -R root:clip "$NEW" && chmod -R g+rX,o-rwx "$NEW"
 cd "$ROOT"
 rm -rf app.prev
 if [ -d app ]; then mv app app.prev; fi
 mv incoming app
 
-changed=0
+# Host files come only from `infra/deploy.sh setup`: here they are compared, never installed.
+host_drift=0
 for unit in app/infra/systemd/*; do
-	name="$(basename "$unit")"
-	cmp -s "$unit" "/etc/systemd/system/$name" || { install -m 644 "$unit" "/etc/systemd/system/$name"; changed=1; }
+	cmp -s "$unit" "/etc/systemd/system/$(basename "$unit")" || { echo "warning: $(basename "$unit") differs from the installed unit" >&2; host_drift=1; }
 done
-if [ "$changed" = 1 ]; then systemctl daemon-reload; fi
-
-conf=/etc/nginx/conf.d/clip.hoandat.com.conf
-if ! cmp -s app/infra/nginx/clip.hoandat.com.conf "$conf"; then
-	if [ -f "$conf" ]; then cp "$conf" "$conf.prev"; fi
-	cp app/infra/nginx/clip.hoandat.com.conf "$conf"
-	if ! nginx -t; then
-		if [ -f "$conf.prev" ]; then mv "$conf.prev" "$conf"; else rm -f "$conf"; fi
-		echo "nginx -t failed: config restored, nothing reloaded" >&2
-		exit 1
-	fi
-	systemctl reload nginx
-	echo "nginx config installed and reloaded"
-fi
+cmp -s app/infra/nginx/clip.hoandat.com.conf /etc/nginx/conf.d/clip.hoandat.com.conf ||
+	{ echo "warning: the nginx site differs from the installed one" >&2; host_drift=1; }
+if [ "$host_drift" = 1 ]; then echo "warning: run infra/deploy.sh setup from an admin machine to install them" >&2; fi
 
 healthy() {
 	for _ in $(seq 1 20); do

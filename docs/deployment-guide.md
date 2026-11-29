@@ -16,12 +16,12 @@ không ghi IP, cổng SSH hay user máy chủ vào đây; dùng placeholder `<SE
 | Lưu giữ | `clip-media-cleanup.timer` mỗi giờ chạy `apps/worker/dist/cleanup.mjs`: xoá job (cả chữ người dùng) đúng ngày hết hạn cùng video và ảnh của nó, phiên hết hạn hoặc 7 ngày không dùng, video không còn job; rồi dọn phần thừa của upload/render |
 | Database | Postgres đang chạy trên `.65`, database `clip`, role `clip` (không dựng instance mới) |
 | Env | `/etc/clip/production.env` (640 `root:clip`), nguồn ở thư mục env iCloud `ENV production/clip-next/` |
-| nginx | `/etc/nginx/conf.d/clip.hoandat.com.conf` (từ `infra/nginx/`), `deploy.sh release` cài khi đổi, `nginx -t` trước khi reload |
+| nginx | `/etc/nginx/conf.d/clip.hoandat.com.conf` (từ `infra/nginx/`), chỉ `deploy.sh setup` cài, `nginx -t` trước khi reload |
 
 **Kết nối ra ngoài ưu tiên IPv4.** IPv6 đi ra từ .65 không chạy và kết nối IPv4 đôi khi mất hơn 2 giây, nên với mặc
 định của Node 22 (happy eyeballs, 250 ms mỗi địa chỉ) lời gọi qua Cloudflare hay bên thứ ba hỏng với
 `AggregateError [ETIMEDOUT]`. Process chạy với `NODE_OPTIONS=--dns-result-order=ipv4first
---network-family-autoselection-attempt-timeout=2500` (`Environment=` trong `infra/systemd/clip-server.service` và `clip-worker.service`): thử IPv4 trước, đợi mỗi địa chỉ 2,5 giây. Bước activate của mỗi release cài lại unit đã đổi.
+--network-family-autoselection-attempt-timeout=2500` (`Environment=` trong `infra/systemd/clip-server.service` và `clip-worker.service`): thử IPv4 trước, đợi mỗi địa chỉ 2,5 giây. Đổi unit thì chạy `deploy.sh setup` để cài, release không cài unit.
 Kiểm: `tr '\0' '\n' < /proc/<pid>/environ | grep NODE_OPTIONS`.
 
 ## Env (`/etc/clip/production.env`)
@@ -67,7 +67,7 @@ Mac M4 ngày 26/10/2026: mẫu 18 giây "Chuyến đi" mất 36 giây theo đư�
    ```
    Migration (`packages/db/drizzle`) tự chạy khi `clip-server` mở Postgres; worker không migrate.
 4. **Máy chủ:** `SSH_TARGET=<user>@<SERVER_65_IP> SSH_OPTS="-p <SSH_PORT> -i <key>" bash infra/deploy.sh setup`
-   (user `clip`, thư mục, unit, timer; không ghi secret).
+   (user `clip`, thư mục, unit, timer, site nginx, lệnh activate; không ghi secret).
 5. **Env:** ghi `/etc/clip/production.env` như trên (`install -m 640 -o root -g clip`).
 6. **Chrome:** `google-chrome` đã có trên `.65` (bản đo ngày 26/10/2026). Kiểm: `sudo -u clip /usr/bin/google-chrome --headless=new --dump-dom about:blank`.
    ffmpeg của máy không có libx264: worker tự dùng `libopenh264` (đã đo được).
@@ -87,10 +87,15 @@ cùng kiểm từ ngoài: trang chủ 200, `/healthz`, `/RELEASE` trả đúng m
 chung: `docs/deploy-standard.md` của workspace `hoandat-app`.
 
 `infra/activate-incoming.sh` (root, `flock` trên `/run/clip-activate.lock` nên hai lần activate không chồng nhau): kiểm
-bản upload (không link, đủ bundle), `pnpm install --prod` cho `@clip/server` và `@clip/worker`, đổi `app/` (giữ
-`app.prev`), cài unit/nginx đã đổi (`nginx -t` trước), restart `clip-server` và đợi `/healthz`. Nếu `/healthz` không lên
+bản upload (không link, đủ bundle), `pnpm install --prod` cho `@clip/server` và `@clip/worker` **bằng user `clip`**
+(không bao giờ bằng root), đổi `app/` (giữ `app.prev`), restart `clip-server` và đợi `/healthz`. Nếu `/healthz` không lên
 trong 20 giây, script tự đổi về `app.prev`, restart `clip-server` rồi thoát mã khác 0 (bản lỗi để lại ở `app.failed`;
 worker chưa bị restart nên vẫn chạy bản cũ). Khi server đã khoẻ mới restart `clip-worker`.
+
+Bản upload **không đổi được máy chủ**: unit systemd, site nginx và chính lệnh activate chỉ cài bằng
+`infra/deploy.sh setup` từ máy dev qua SSH admin. Activate chỉ so sánh: unit hay nginx của bản upload khác bản đang cài
+thì in cảnh báo và vẫn kích hoạt code. Lý do: khoá deploy nằm trên GitHub; nếu lộ, bản upload không được là đường lên
+root. Đổi unit hay nginx thì sau khi push chạy `deploy.sh setup`, rồi mới deploy.
 
 **Dự phòng khi CI hỏng:** `SSH_TARGET=<root>@<SERVER_65_IP> SSH_OPTS=... bash infra/deploy.sh release`. Script từ chối
 worktree chưa sạch và commit chưa lên `origin/main`, chạy gate và build ở máy dev, đóng gói, upload, cài lại
@@ -108,8 +113,8 @@ không bị mất video vì một lần deploy.
 `apps/web/src/styles/tokens.css`), không có nút đổi sáng/tối nên trang không có script inline nào: `script-src` của
 `$clip_csp` chỉ có `'self'` và beacon Cloudflare. `img-src` thêm `https://lh3.googleusercontent.com` và
 `https://avatars.githubusercontent.com` cho ảnh đại diện (từ IdP) trong menu tài khoản trên header. Ngôn ngữ vẫn dùng chung cookie `hd_lang` với các app hoandat.com
-(`@achoo254/app-shell/preferences`). Release cài site nginx đã đổi ngay sau khi đổi `app/`, nên web và CSP lên cùng
-lần. Sau release, mở `https://clip.hoandat.com/`: console không có lỗi CSP. Quay lại bằng tay về bản còn dùng khung
+(`@achoo254/app-shell/preferences`). Site nginx (và CSP trong đó) chỉ đổi qua `deploy.sh setup`: đổi CSP thì chạy
+setup trước rồi mới release. Sau release, mở `https://clip.hoandat.com/`: console không có lỗi CSP. Quay lại bằng tay về bản còn dùng khung
 chung (có script theme inline) mà không đổi nginx thì script đó bị CSP chặn: trang vẫn chạy, chỉ theo sáng/tối của
 máy; muốn sạch thì cài lại site nginx của bản đó.
 

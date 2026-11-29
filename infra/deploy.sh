@@ -6,13 +6,16 @@
 #   SSH_TARGET=... SSH_OPTS=... bash infra/deploy.sh voice
 #
 # setup    one-time and idempotent: system user `clip` (nginx joins its group to read videos), /var/www/clip and
-#          its media directories, the systemd units and the cleanup timer, /etc/clip. It writes no secret: the env
-#          file /etc/clip/production.env comes from the iCloud env folder "ENV production/clip-next/" (see
-#          docs/deployment-guide.md). The database and the nginx site are separate steps of that guide.
+#          its media directories, the systemd units and the cleanup timer, /etc/clip, the nginx site (nginx -t first,
+#          the previous file restored on failure), the activation command. It writes no secret: the env file
+#          /etc/clip/production.env comes from the iCloud env folder "ENV production/clip-next/" (see
+#          docs/deployment-guide.md). The database is a separate step of that guide.
 # release  break-glass only: a push to main deploys through .github/workflows/deploy.yml. Refuses a dirty tree or a
 #          commit not on origin/main, runs the gates and the build here, packs (infra/pack-release.sh), uploads to
-#          ci-incoming/<id> and runs the same activation as CI (infra/activate-incoming.sh: pnpm install --prod,
-#          switch app/, keep app.prev, units, nginx, /healthz, rollback, worker restart).
+#          ci-incoming/<id> and runs the same activation as CI (infra/activate-incoming.sh: pnpm install --prod as the
+#          app user, switch app/, keep app.prev, /healthz, rollback, worker restart).
+# Units, the nginx site and the activation command reach the host only through `setup` (an admin login): a release
+# uploaded by CI cannot change them.
 # voice    idempotent: the spoken voice (VieNeu-TTS v3 Nano, CPU) under /var/www/clip/tts, owned by `clip`: a pinned
 #          uv, its own CPython 3.12 (python/), the Python environment of apps/worker/tts/requirements.txt (pyenv/) and
 #          the model at a pinned revision, checked against apps/worker/tts/vieneu-v3-nano.sha256 (models/). Touches
@@ -42,8 +45,17 @@ setup() {
 		chown -R clip:clip $REMOTE/media && chmod 750 $REMOTE/media $REMOTE/media/videos
 		chmod 750 /etc/clip && chown root:clip /etc/clip
 		install -m 644 /tmp/clip-setup/infra/systemd/* /etc/systemd/system/
+		install -m 755 -o root -g root /tmp/clip-setup/infra/activate-incoming.sh /usr/local/sbin/clip-activate-incoming
 		systemctl daemon-reload
 		systemctl enable --now clip-media-cleanup.timer
+		conf=/etc/nginx/conf.d/clip.hoandat.com.conf
+		if ! cmp -s /tmp/clip-setup/infra/nginx/clip.hoandat.com.conf \$conf; then
+			[ -f \$conf ] && cp \$conf \$conf.prev
+			install -m 644 /tmp/clip-setup/infra/nginx/clip.hoandat.com.conf \$conf
+			if nginx -t; then systemctl reload nginx && rm -f \$conf.prev && echo 'nginx site installed'
+			else if [ -f \$conf.prev ]; then mv \$conf.prev \$conf; else rm -f \$conf; fi; echo 'nginx -t failed: site restored' >&2; exit 1; fi
+		fi
+		rm -rf /tmp/clip-setup
 		[ -s /etc/clip/production.env ] || echo 'next: write /etc/clip/production.env (docs/deployment-guide.md), then release'
 		echo setup done"
 }
