@@ -12,8 +12,9 @@
 #          docs/deployment-guide.md). The database is a separate step of that guide.
 # release  break-glass only: a push to main deploys through .github/workflows/deploy.yml. Refuses a dirty tree or a
 #          commit not on origin/main, runs the gates and the build here, packs (infra/pack-release.sh), uploads to
-#          ci-incoming/<id> and runs the same activation as CI (infra/activate-incoming.sh: pnpm install --prod as the
-#          app user, switch app/, keep app.prev, /healthz, rollback, worker restart).
+#          ci-incoming/<id> as `clip-deploy` (as CI does) and runs the activation command `setup` installed
+#          (infra/activate-incoming.sh: copy into a root-only directory, pnpm install --prod as the app user, switch
+#          app/, keep app.prev, /healthz, rollback, worker restart). A changed activate-incoming.sh needs `setup` first.
 # Units, the nginx site and the activation command reach the host only through `setup` (an admin login): a release
 # uploaded by CI cannot change them.
 # voice    idempotent: the spoken voice (VieNeu-TTS v3 Nano, CPU) under /var/www/clip/tts, owned by `clip`: a pinned
@@ -37,25 +38,30 @@ cd "$(git rev-parse --show-toplevel)"
 remote() { ssh "${ssh_opts[@]}" "$SSH_TARGET" "$@"; }
 
 setup() {
+	# A fresh directory of its own (mktemp), never a fixed /tmp path another user could create first. Inside media/
+	# (owned by clip) root changes nothing itself: clip makes its own subdirectories.
 	tar -czf - infra | remote "set -euo pipefail
-		rm -rf /tmp/clip-setup && mkdir -p /tmp/clip-setup && tar xzf - --no-same-owner -C /tmp/clip-setup
+		d=\$(mktemp -d)
+		trap 'rm -rf \"\$d\"' EXIT
+		tar xzf - --no-same-owner -C \"\$d\"
 		id clip >/dev/null 2>&1 || useradd --system --home-dir $REMOTE --shell /sbin/nologin clip
 		usermod -aG clip nginx
-		mkdir -p $REMOTE/media/videos $REMOTE/media/inputs $REMOTE/media/tmp /etc/clip
-		chown -R clip:clip $REMOTE/media && chmod 750 $REMOTE/media $REMOTE/media/videos
+		mkdir -p $REMOTE /etc/clip
+		install -d -m 750 -o clip -g clip $REMOTE/media
+		cd / && runuser -u clip -- mkdir -p $REMOTE/media/videos $REMOTE/media/inputs $REMOTE/media/tmp
+		runuser -u clip -- chmod 750 $REMOTE/media/videos
 		chmod 750 /etc/clip && chown root:clip /etc/clip
-		install -m 644 /tmp/clip-setup/infra/systemd/* /etc/systemd/system/
-		install -m 755 -o root -g root /tmp/clip-setup/infra/activate-incoming.sh /usr/local/sbin/clip-activate-incoming
+		install -m 644 \$d/infra/systemd/* /etc/systemd/system/
+		install -m 755 -o root -g root \$d/infra/activate-incoming.sh /usr/local/sbin/clip-activate-incoming
 		systemctl daemon-reload
 		systemctl enable --now clip-media-cleanup.timer
 		conf=/etc/nginx/conf.d/clip.hoandat.com.conf
-		if ! cmp -s /tmp/clip-setup/infra/nginx/clip.hoandat.com.conf \$conf; then
+		if ! cmp -s \$d/infra/nginx/clip.hoandat.com.conf \$conf; then
 			[ -f \$conf ] && cp \$conf \$conf.prev
-			install -m 644 /tmp/clip-setup/infra/nginx/clip.hoandat.com.conf \$conf
+			install -m 644 \$d/infra/nginx/clip.hoandat.com.conf \$conf
 			if nginx -t; then systemctl reload nginx && rm -f \$conf.prev && echo 'nginx site installed'
 			else if [ -f \$conf.prev ]; then mv \$conf.prev \$conf; else rm -f \$conf; fi; echo 'nginx -t failed: site restored' >&2; exit 1; fi
 		fi
-		rm -rf /tmp/clip-setup
 		[ -s /etc/clip/production.env ] || echo 'next: write /etc/clip/production.env (docs/deployment-guide.md), then release'
 		echo setup done"
 }
@@ -89,9 +95,11 @@ release() {
 	bash infra/pack-release.sh "$work/release"
 
 	echo "== upload $id"
+	# Uploaded as the deploy user, like CI. The activation command is never installed from an upload: only `setup` does.
 	tar -czf - -C "$work/release" . |
-		remote "set -euo pipefail; mkdir -p $REMOTE/ci-incoming/$id; tar xzf - --no-same-owner -C $REMOTE/ci-incoming/$id
-			install -m 755 -o root -g root $REMOTE/ci-incoming/$id/infra/activate-incoming.sh /usr/local/sbin/clip-activate-incoming"
+		remote "set -euo pipefail; cd /
+			runuser -u clip-deploy -- mkdir $REMOTE/ci-incoming/$id
+			runuser -u clip-deploy -- tar xzf - -C $REMOTE/ci-incoming/$id"
 
 	echo "== activate (the same step CI runs; it waits for any other activation)"
 	remote "/usr/local/sbin/clip-activate-incoming $id" </dev/null
@@ -106,24 +114,27 @@ NANO_REVISION=aba295eb96a6fa6003ebe417cc1f2802a7adc1dc
 VOICE_DIR=$REMOTE/tts
 
 voice() {
+	# A fresh work directory (mktemp), readable by clip; inside $VOICE_DIR (owned by clip) only clip acts.
 	tar -czf - apps/worker/tts | remote "set -euo pipefail
 		T=$VOICE_DIR
-		rm -rf /tmp/clip-voice && mkdir -p /tmp/clip-voice && tar xzf - --no-same-owner -C /tmp/clip-voice
-		src=/tmp/clip-voice/apps/worker/tts
-		chmod -R a+rX /tmp/clip-voice
+		w=\$(mktemp -d)
+		trap 'rm -rf \"\$w\"' EXIT
+		tar xzf - --no-same-owner -C \$w
+		src=\$w/apps/worker/tts
+		chmod -R a+rX \$w
 		free=\$(df --output=avail -m /var/www | tail -1)
 		[ \$free -gt 2048 ] || { echo \"only \$free MB free under /var/www: the voice needs about 1 GB while installing\" >&2; exit 1; }
 		id clip >/dev/null 2>&1 || { echo 'no user clip: run setup first' >&2; exit 1; }
-		install -d -o clip -g clip -m 750 \$T \$T/bin \$T/models
-
-		if ! \$T/bin/uv --version 2>/dev/null | grep -q ' $UV_VERSION'; then
-			cd /tmp && curl -fsSLo clip-uv.tgz https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz
-			echo '$UV_SHA256  clip-uv.tgz' | sha256sum -c --quiet
-			tar xzf clip-uv.tgz && install -o clip -g clip -m 755 uv-x86_64-unknown-linux-gnu/uv \$T/bin/uv
-			rm -rf clip-uv.tgz uv-x86_64-unknown-linux-gnu
-		fi
+		install -d -o clip -g clip -m 750 \$T
 		as_clip() { runuser -u clip -- env HOME=\$T UV_CACHE_DIR=\$T/.uv-cache UV_PYTHON_INSTALL_DIR=\$T/python HF_HOME=\$T/.hf-cache HF_HUB_DISABLE_TELEMETRY=1 \"\$@\"; }
 		cd \$T
+		as_clip mkdir -p bin models
+
+		if ! as_clip bin/uv --version 2>/dev/null | grep -q ' $UV_VERSION'; then
+			curl -fsSLo \$w/uv.tgz https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz
+			(cd \$w && echo '$UV_SHA256  uv.tgz' | sha256sum -c --quiet && tar xzf uv.tgz && chmod -R a+rX uv-x86_64-unknown-linux-gnu)
+			as_clip install -m 755 \$w/uv-x86_64-unknown-linux-gnu/uv bin/uv
+		fi
 		as_clip bin/uv python install --no-bin $PYTHON_VERSION
 		[ -x pyenv/bin/python ] || as_clip bin/uv venv --quiet --python $PYTHON_VERSION --managed-python pyenv
 		as_clip bin/uv pip sync --quiet --python pyenv/bin/python \$src/requirements.txt
@@ -134,15 +145,14 @@ from huggingface_hub import hf_hub_download
 for name in [line.split()[1] for line in open(sys.argv[1])]:
     hf_hub_download(\"$NANO_REPO\", name, revision=\"$NANO_REVISION\", local_dir=\"models/vieneu-v3-nano\")
 ' \$src/vieneu-v3-nano.sha256
-		(cd models/vieneu-v3-nano && sha256sum -c --quiet \$src/vieneu-v3-nano.sha256)
+		as_clip sh -c 'cd models/vieneu-v3-nano && sha256sum -c --quiet \"\$1\"' sh \$src/vieneu-v3-nano.sha256
 		as_clip bin/uv cache clean --quiet
-		rm -rf .uv-cache .hf-cache .cache models/vieneu-v3-nano/.cache
+		as_clip rm -rf .uv-cache .hf-cache .cache models/vieneu-v3-nano/.cache
 
-		echo '{\"voice\": \"Trúc Ly\", \"lines\": [\"Clip xin chào, giọng đọc đã sẵn sàng.\"]}' > /tmp/clip-voice/request.json
-		install -d -o clip -g clip /tmp/clip-voice/out
-		runuser -u clip -- env HOME=/tmp/clip-voice/out HF_HUB_OFFLINE=1 nice -n 15 pyenv/bin/python -I \$src/synthesize.py \\
-			--request /tmp/clip-voice/request.json --model-dir models/vieneu-v3-nano --out-dir /tmp/clip-voice/out --threads 2 | tail -1
-		rm -rf /tmp/clip-voice
+		echo '{\"voice\": \"Trúc Ly\", \"lines\": [\"Clip xin chào, giọng đọc đã sẵn sàng.\"]}' > \$w/request.json
+		install -d -o clip -g clip \$w/out
+		runuser -u clip -- env HOME=\$w/out HF_HUB_OFFLINE=1 nice -n 15 pyenv/bin/python -I \$src/synthesize.py \\
+			--request \$w/request.json --model-dir models/vieneu-v3-nano --out-dir \$w/out --threads 2 | tail -1
 		du -sh python pyenv models
 		grep -q '^VOICE_DIR=' /etc/clip/production.env 2>/dev/null || echo 'next: add VOICE_DIR=$VOICE_DIR to /etc/clip/production.env, then restart clip-server and clip-worker'
 		echo voice done"

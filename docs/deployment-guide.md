@@ -86,11 +86,27 @@ mẫu qua package, worker chạy CLI `hyperframes` từ `node_modules`; không g
 cùng kiểm từ ngoài: trang chủ 200, `/healthz`, `/RELEASE` trả đúng mã release. Quy tắc
 chung: `docs/deploy-standard.md` của workspace `hoandat-app`.
 
-`infra/activate-incoming.sh` (root, `flock` trên `/run/clip-activate.lock` nên hai lần activate không chồng nhau): kiểm
-bản upload (không link, đủ bundle), `pnpm install --prod` cho `@clip/server` và `@clip/worker` **bằng user `clip`**
-(không bao giờ bằng root), đổi `app/` (giữ `app.prev`), restart `clip-server` và đợi `/healthz`. Nếu `/healthz` không lên
-trong 20 giây, script tự đổi về `app.prev`, restart `clip-server` rồi thoát mã khác 0 (bản lỗi để lại ở `app.failed`;
-worker chưa bị restart nên vẫn chạy bản cũ). Khi server đã khoẻ mới restart `clip-worker`.
+`infra/activate-incoming.sh` (root, `flock` trên `/run/clip-activate.lock` nên hai lần activate không chồng nhau).
+Root **không bao giờ xử lý cây file mà user khác còn chạm được** (đổi tên thư mục không đuổi được tiến trình đang giữ
+cwd trong đó):
+
+1. Chép bản upload bằng `tar` đọc dưới quyền `clip-deploy` vào thư mục mới `mktemp -d` chỉ root vào được
+   (`--no-same-owner --no-same-permissions`, umask 077), rồi xoá `ci-incoming/<id>`. Từ chối nếu có link hay file đặc
+   biệt, hoặc thiếu bundle.
+2. `pnpm install --prod` cho `@clip/server` và `@clip/worker` **bằng user `clip`** (không bao giờ bằng root) trong bản
+   sao scratch của user đó, qua `systemd-run --uid --gid --wait --pipe --collect -p PrivateTmp=yes`: xong là mọi tiến
+   trình con bị dừng. Kết quả chép về root theo đúng cách ở bước 1. Link chỉ được nằm trong `node_modules` và phải trỏ
+   vào trong cây.
+3. Ghi `RELEASE`, đặt quyền `root:clip`, thư mục 750, file 640 (không ai ngoài root ghi được); kiểm lại từng file (chủ
+   root, không bit ghi nhóm/khác) rồi mới đổi `app/` (giữ `app.prev`).
+4. Restart `clip-server` và đợi 20 giây tới khi `/healthz` trả lời **từ chính tiến trình của unit** (`MainPID` đang nghe
+   cổng 4840; tiến trình lạ giữ cổng không làm xanh giả). Không lên thì script tự đổi về `app.prev`, restart
+   `clip-server` rồi thoát mã khác 0 (bản lỗi để lại ở `app.failed`; worker chưa bị restart nên vẫn chạy bản cũ). Khi
+   server đã khoẻ mới restart `clip-worker`. Server không trả mã release; mã release kiểm từ ngoài qua `/RELEASE` (nginx).
+
+Fd của khoá không truyền cho `runuser`/`systemd-run`. Lỗi giữa chừng thì thư mục tạm và bản upload đều bị xoá.
+`bash infra/activate-incoming.test.sh` (chạy trong `ci`, Linux) kiểm bước chép và các bước kiểm cây: thư mục 0777, link
+`RELEASE` ra ngoài, FIFO, archive dựng sẵn ghi xuyên link hay có `..`, link `node_modules` ra ngoài cây.
 
 Bản upload **không đổi được máy chủ**: unit systemd, site nginx và chính lệnh activate chỉ cài bằng
 `infra/deploy.sh setup` từ máy dev qua SSH admin. Activate chỉ so sánh: unit hay nginx của bản upload khác bản đang cài
@@ -98,8 +114,10 @@ thì in cảnh báo và vẫn kích hoạt code. Lý do: khoá deploy nằm trê
 root. Đổi unit hay nginx thì sau khi push chạy `deploy.sh setup`, rồi mới deploy.
 
 **Dự phòng khi CI hỏng:** `SSH_TARGET=<root>@<SERVER_65_IP> SSH_OPTS=... bash infra/deploy.sh release`. Script từ chối
-worktree chưa sạch và commit chưa lên `origin/main`, chạy gate và build ở máy dev, đóng gói, upload, cài lại
-`activate-incoming.sh` vào `/usr/local/sbin` rồi chạy đúng bước activate như CI.
+worktree chưa sạch và commit chưa lên `origin/main`, chạy gate và build ở máy dev, đóng gói, upload bằng `clip-deploy`
+như CI rồi chạy lệnh activate **đã cài**. Lệnh dự phòng không cài activate từ bản upload: đổi
+`infra/activate-incoming.sh` thì chạy `deploy.sh setup` trước. `setup` và `voice` dùng thư mục `mktemp -d` riêng, không
+dùng đường `/tmp` cố định; trong `media/` và `tts/` (của user `clip`) mọi thao tác chạy bằng `clip`, không bằng root.
 
 **Dừng worker giữa chừng** (release, restart): `KillMode=mixed` gửi SIGTERM cho riêng tiến trình worker. Worker
 huỷ lần render đang chạy (công cụ nhận SIGTERM, 10 giây sau là SIGKILL), **đưa job về hàng đợi** kèm ảnh, rồi thoát;

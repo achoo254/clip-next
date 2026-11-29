@@ -3,89 +3,183 @@
 # infra/deploy.sh release). Installed as root at /usr/local/sbin/clip-activate-incoming; `clip-deploy` may run only
 # this command through sudo (infra/setup-deploy-user.sh).
 #   clip-activate-incoming <release-id>
-# One activation at a time (flock). The upload moves to a root-owned directory, is rejected if it holds links or
-# special files or misses a bundle, gets `pnpm install --prod` for the server and worker (run as the app user, never
-# as root), then replaces app/ (the previous one kept as app.prev). clip-server restarts and must answer /healthz
-# within 20 s, otherwise app.prev comes back and the script exits 1 (the worker keeps running the previous code).
-# Then clip-worker restarts.
+# One activation at a time (flock). Root never works on a tree another user can still reach: the upload is read as
+# `clip-deploy` and copied into a fresh directory only root can enter, then rejected if it holds links or special files
+# or misses a bundle. `pnpm install --prod` for the server and worker runs as the app user in a scratch copy (a systemd
+# unit that ends with every process it started), and the result is copied back the same way. The final tree belongs
+# to root (group clip, nothing writable but by root) and replaces app/ (the previous one kept as app.prev).
+# clip-server restarts and must answer /healthz within 20 s from its own process, otherwise app.prev comes back and the
+# script exits 1 (the worker keeps running the previous code). Then clip-worker restarts.
 # The release never changes the host: systemd units, the nginx site and this script itself are installed only by
 # `infra/deploy.sh setup` from an admin machine. A release whose units or nginx site differ from the installed ones
 # gets a warning, and its code is activated anyway.
+# infra/activate-incoming.test.sh sources this file for its copy and check functions.
 set -euo pipefail
 ROOT=/var/www/clip
 PORT=4840
-PNPM="npx --yes pnpm@11.9.0"
-ID="${1:?usage: clip-activate-incoming <release-id>}"
-[[ "$ID" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$ ]] || { echo "bad release id" >&2; exit 2; }
-[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+APP_USER=clip
+DEPLOY_USER=clip-deploy
+PNPM=(/opt/node22/bin/npx --yes pnpm@11.9.0)
+REQUIRED=(pnpm-lock.yaml apps/server/dist/server.mjs apps/worker/dist/main.mjs apps/worker/dist/cleanup.mjs
+	apps/web/dist/index.html)
+# Who must own every file of the final tree (the test runs unprivileged).
+TREE_OWNER=root
 
-# One activation at a time: a CI deploy and a manual release from a dev machine may meet.
-exec 9>/run/clip-activate.lock
-flock -w 600 9 || { echo "another activation still holds /run/clip-activate.lock" >&2; exit 1; }
-
-[ -s /etc/clip/production.env ] || { echo "no /etc/clip/production.env: run setup and write it first" >&2; exit 1; }
-SRC="$ROOT/ci-incoming/$ID"
-NEW="$ROOT/incoming"
-[ -d "$SRC" ] && [ ! -L "$SRC" ] || { echo "incoming release $ID missing" >&2; exit 2; }
-
-rm -rf "$NEW"
-mv "$SRC" "$NEW"
-chown -R root:root "$NEW"
-reject() {
-	rm -rf "$NEW"
-	echo "incoming release $ID $1" >&2
-	exit 2
+# Copies <src> into the empty directory <dest>, reading as <user>: a link in <src> can only reach what that user reads
+# anyway, and nobody but root can enter <dest>. GNU tar refuses members with `..`, strips leading `/` and defers links
+# that point out of the tree, so no member is written through a link; the umask leaves nothing open until
+# set_final_modes. The lock (fd 9) is not handed to the other user.
+copy_as() {
+	local user="$1" src="$2" dest="$3"
+	runuser -u "$user" -- tar -C "$src" -cf - . 9>&- |
+		(umask 077 && tar -C "$dest" -xf - --no-same-owner --no-same-permissions --no-overwrite-dir)
 }
-[ -z "$(find "$NEW" ! -type f ! -type d -print -quit)" ] || reject "has links or special files"
-for f in pnpm-lock.yaml apps/server/dist/server.mjs apps/worker/dist/main.mjs apps/worker/dist/cleanup.mjs apps/web/dist/index.html; do
-	[ -f "$NEW/$f" ] || reject "has no $f"
-done
-printf '%s\n' "$ID" >"$NEW/apps/web/dist/RELEASE"
 
-export PATH=/opt/node22/bin:$PATH
-# Install scripts of the dependencies run as the app user, which runs this code anyway, in a throwaway home.
-chown -R clip:clip "$NEW"
-INSTALL_HOME="$(mktemp -d)"
-chown clip:clip "$INSTALL_HOME"
-runuser -u clip -- env HOME="$INSTALL_HOME" npm_config_cache="$INSTALL_HOME/npm" PATH="$PATH" \
-	sh -c "cd '$NEW' && $PNPM install --prod --frozen-lockfile --filter '@clip/server...' --filter '@clip/worker...' --reporter=silent"
-rm -rf "$INSTALL_HOME"
-chown -R root:clip "$NEW" && chmod -R g+rX,o-rwx "$NEW"
-cd "$ROOT"
-rm -rf app.prev
-if [ -d app ]; then mv app app.prev; fi
-mv incoming app
+# An upload holds regular files and directories only.
+check_upload() {
+	local found
+	found="$(find "$1" ! -type f ! -type d -print -quit)" || return 1
+	[ -z "$found" ] || { echo "has links or special files (${found#"$1"/})" >&2; return 1; }
+}
 
-# Host files come only from `infra/deploy.sh setup`: here they are compared, never installed.
-host_drift=0
-for unit in app/infra/systemd/*; do
-	cmp -s "$unit" "/etc/systemd/system/$(basename "$unit")" || { echo "warning: $(basename "$unit") differs from the installed unit" >&2; host_drift=1; }
-done
-cmp -s app/infra/nginx/clip.hoandat.com.conf /etc/nginx/conf.d/clip.hoandat.com.conf ||
-	{ echo "warning: the nginx site differs from the installed one" >&2; host_drift=1; }
-if [ "$host_drift" = 1 ]; then echo "warning: run infra/deploy.sh setup from an admin machine to install them" >&2; fi
+# After the install, links are allowed under node_modules only, and each must resolve inside the tree.
+check_installed() {
+	local tree="$1" real found link target
+	real="$(realpath -e -- "$tree")" || return 1
+	found="$(find "$tree" ! -type f ! -type d ! -type l -print -quit)" || return 1
+	[ -z "$found" ] || { echo "has special files (${found#"$tree"/})" >&2; return 1; }
+	found="$(find "$tree" -type l ! -path '*/node_modules/*' -print -quit)" || return 1
+	[ -z "$found" ] || { echo "has a link out of node_modules (${found#"$tree"/})" >&2; return 1; }
+	while IFS= read -r -d '' link; do
+		target="$(realpath -m -- "$link")" || { echo "has a link that does not resolve (${link#"$tree"/})" >&2; return 1; }
+		case "$target" in
+			"$real"/*) ;;
+			*) echo "has a link out of the release (${link#"$tree"/})" >&2; return 1 ;;
+		esac
+	done < <(find "$tree" -type l -print0)
+	# A listing cut short would leave links unchecked.
+	wait "$!" || { echo "could not be listed" >&2; return 1; }
+}
 
+check_bundle() {
+	local f
+	for f in "${REQUIRED[@]}"; do
+		[ -f "$1/$f" ] || { echo "has no $f" >&2; return 1; }
+	done
+}
+
+# Readable by the app user and by nginx (in group clip, from setup), writable by root only, by nobody else at all;
+# then every file is checked, so nothing another user could still change reaches app/.
+set_final_modes() {
+	local tree="$1" group="$2" found
+	chgrp -R -h "$group" "$tree" && chmod -R u=rwX,g=rX,o= "$tree" || return 1
+	found="$(find "$tree" \( ! -user "$TREE_OWNER" -o \( ! -type l -perm /022 \) \) -print -quit)" || return 1
+	[ -z "$found" ] || { echo "has a file not owned by $TREE_OWNER or writable by others (${found#"$tree"/})" >&2; return 1; }
+}
+
+# /healthz must come from the unit's own process: a leftover process holding the port would answer for a release that
+# never started.
 healthy() {
+	local pid
 	for _ in $(seq 1 20); do
-		curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null && return 0
+		pid="$(systemctl show -p MainPID --value clip-server)"
+		if [ "${pid:-0}" -gt 0 ] && ss -Hltnp "sport = :$PORT" | grep -q "pid=$pid," &&
+			curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null; then
+			return 0
+		fi
 		sleep 1
 	done
 	return 1
 }
-systemctl enable clip-server clip-worker >/dev/null
-systemctl restart clip-server
-if ! healthy; then
-	journalctl -u clip-server -n 40 --no-pager || true
-	if [ -d app.prev ]; then
-		echo "healthz failed: switching back to the previous release" >&2
-		rm -rf app.failed && mv app app.failed && mv app.prev app
-		systemctl restart clip-server
-		if healthy; then echo "previous release is back and healthy" >&2; else echo "previous release is not healthy either" >&2; fi
+
+main() {
+	local id="${1:?usage: clip-activate-incoming <release-id>}"
+	[[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$ ]] || { echo "bad release id" >&2; exit 2; }
+	[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+	umask 022
+	cd /
+
+	# One activation at a time: a CI deploy and a manual release from a dev machine may meet.
+	exec 9>/run/clip-activate.lock
+	flock -w 600 9 || { echo "another activation still holds /run/clip-activate.lock" >&2; exit 1; }
+
+	[ -s /etc/clip/production.env ] || { echo "no /etc/clip/production.env: run setup and write it first" >&2; exit 1; }
+	SRC="$ROOT/ci-incoming/$id"
+	[ -d "$SRC" ] && [ ! -L "$SRC" ] || { echo "incoming release $id missing" >&2; exit 2; }
+	NEW="" SCRATCH="" FINAL=""
+	# Whatever happens, the upload and the work directories go (rm -rf never follows a link).
+	trap 'rm -rf -- "$SRC" ${NEW:+"$NEW"} ${SCRATCH:+"$SCRATCH"} ${FINAL:+"$FINAL"}' EXIT
+	reject() {
+		echo "incoming release $id $1" >&2
+		exit 2
+	}
+
+	NEW="$(mktemp -d "$ROOT/.activate.XXXXXXXX")"
+	copy_as "$DEPLOY_USER" "$SRC" "$NEW" || reject "could not be read as $DEPLOY_USER"
+	rm -rf -- "$SRC"
+	check_upload "$NEW" || reject "is refused"
+	check_bundle "$NEW" || reject "is incomplete"
+
+	# Install scripts of the dependencies run as the app user, which runs this code anyway, in a scratch copy that
+	# user owns, inside a directory it cannot rename (root:clip 710). The unit takes every process with it.
+	SCRATCH="$(mktemp -d "$ROOT/.install.XXXXXXXX")"
+	mkdir "$SCRATCH/home" "$SCRATCH/tree"
+	chown "$APP_USER:$APP_USER" "$SCRATCH/home" "$SCRATCH/tree"
+	chgrp "$APP_USER" "$SCRATCH" && chmod 710 "$SCRATCH"
+	tar -C "$NEW" -cf - . | runuser -u "$APP_USER" -- tar -C "$SCRATCH/tree" -xf - 9>&- ||
+		reject "could not be copied for the install"
+	rm -rf -- "$NEW"
+	NEW=""
+	systemd-run --quiet --wait --pipe --collect --uid="$APP_USER" --gid="$APP_USER" -p PrivateTmp=yes \
+		--working-directory="$SCRATCH/tree" -E HOME="$SCRATCH/home" -E npm_config_cache="$SCRATCH/home/npm" \
+		-E PATH=/opt/node22/bin:/usr/bin:/bin -- \
+		"${PNPM[@]}" install --prod --frozen-lockfile --filter '@clip/server...' --filter '@clip/worker...' \
+		--reporter=silent </dev/null 9>&- ||
+		reject "failed pnpm install"
+
+	FINAL="$(mktemp -d "$ROOT/.activate.XXXXXXXX")"
+	copy_as "$APP_USER" "$SCRATCH/tree" "$FINAL" || reject "could not be read back as $APP_USER"
+	rm -rf -- "$SCRATCH"
+	SCRATCH=""
+	check_installed "$FINAL" || reject "is refused after the install"
+	check_bundle "$FINAL" || reject "is incomplete after the install"
+	printf '%s\n' "$id" >"$FINAL/apps/web/dist/RELEASE"
+	set_final_modes "$FINAL" "$APP_USER" || reject "is refused"
+
+	cd "$ROOT"
+	rm -rf app.prev
+	if [ -d app ]; then mv app app.prev; fi
+	mv "$FINAL" app
+	FINAL=""
+
+	# Host files come only from `infra/deploy.sh setup`: here they are compared, never installed.
+	local host_drift=0 unit
+	for unit in app/infra/systemd/*; do
+		cmp -s "$unit" "/etc/systemd/system/$(basename "$unit")" || { echo "warning: $(basename "$unit") differs from the installed unit" >&2; host_drift=1; }
+	done
+	cmp -s app/infra/nginx/clip.hoandat.com.conf /etc/nginx/conf.d/clip.hoandat.com.conf ||
+		{ echo "warning: the nginx site differs from the installed one" >&2; host_drift=1; }
+	if [ "$host_drift" = 1 ]; then echo "warning: run infra/deploy.sh setup from an admin machine to install them" >&2; fi
+
+	systemctl enable clip-server clip-worker >/dev/null
+	systemctl restart clip-server
+	if ! healthy; then
+		journalctl -u clip-server -n 40 --no-pager || true
+		if [ -d app.prev ]; then
+			echo "healthz failed: switching back to the previous release" >&2
+			rm -rf app.failed && mv app app.failed && mv app.prev app
+			systemctl restart clip-server
+			if healthy; then echo "previous release is back and healthy" >&2; else echo "previous release is not healthy either" >&2; fi
+		fi
+		# The worker was not restarted: it still runs the previous code.
+		exit 1
 	fi
-	# The worker was not restarted: it still runs the previous code.
-	exit 1
+	# The worker puts the job in hand back in the queue and restarts (KillMode=mixed, TimeoutStopSec).
+	systemctl restart clip-worker
+	systemctl is-active clip-worker >/dev/null
+	echo "healthz ok: clip.hoandat.com now serves $id"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	main "$@"
 fi
-# The worker puts the job in hand back in the queue and restarts (KillMode=mixed, TimeoutStopSec).
-systemctl restart clip-worker
-systemctl is-active clip-worker >/dev/null
-echo "healthz ok: clip.hoandat.com now serves $ID"

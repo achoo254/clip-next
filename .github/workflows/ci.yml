@@ -33,4 +33,6 @@ jobs:
       # Photo cleaning decodes with ffprobe and ffmpeg, as the server does.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
       - run: pnpm test
+      # The copy and tree checks of the release activation (infra/activate-incoming.sh).
+      - run: bash infra/activate-incoming.test.sh
       - run: pnpm build
