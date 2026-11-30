@@ -1,5 +1,7 @@
 # clip-next
 
+> **Đã dừng vận hành từ 30/11/2026.** `clip.hoandat.com` trả `410 Gone` ở mọi đường dẫn; dịch vụ, database và thư mục chạy trên máy chủ đã gỡ, các workflow CI/deploy đã bỏ. Các phần cài đặt, vận hành và deploy bên dưới chỉ còn là tài liệu lịch sử, không dùng cho app đang chạy. Repo giữ công khai để tham khảo; ai muốn có thể fork và phát triển tiếp theo giấy phép của repo.
+
 **Clip** (`clip.hoandat.com`): chọn một mẫu, gõ vài dòng chữ, thêm tối đa 3 ảnh, xem trước ngay trên trình duyệt
 rồi nhận về một video dọc MP4 1080×1920 (≤ 20 giây) để tải xuống hoặc chia sẻ. Đăng nhập bằng tài khoản
 hoandat.com; app thuộc tầng giải trí của hệ sinh thái `*-next`.
